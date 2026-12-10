@@ -1,0 +1,5 @@
+# 忽略CMake构建产物
+/build
+# 忽略cache文件夹
+/.cache
+
