@@ -164,6 +164,13 @@ namespace HAL
     };
 
     /**
+     * @brief 创建一个 IpAddress 结构体
+     * @note 使用样例：IpAddress addr = HAL::IpAddr(192, 168, 1, 100, 8080);
+     * @return IpAddress 结构体
+     */
+    IpAddress IpAddr(uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint16_t port);
+
+    /**
      * @brief 将字符串形式的 IP 地址转换为 32 位整型
      * @param ipStr IP 字符串，例如 "192.168.0.1"
      * @param ipOutUi32 [out] 转换后的主机字节序 uint32_t IP 地址

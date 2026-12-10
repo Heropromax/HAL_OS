@@ -15,219 +15,548 @@
  * ======================================================================================
  */
 
-#pragma once
+#include "HAL_OS.hpp"
 
-#include <string>
-#include <cstdint>
-#include <memory>
+#ifdef _WIN32
+// ===================================================================================
+// Windows Implementation
+// ===================================================================================
+#include <chrono>
+#include <mutex>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
 
-namespace HAL
+#ifdef _WIN32
+#pragma comment(lib, "Ws2_32.lib")
+#endif
+
+// ================================================= 时间工具 (Time Utils)
+void HAL::SleepMs(int milliseconds)
 {
-    // ==================================================================================
-    // 时间工具 (Time Utils)
-    // ==================================================================================
+    Sleep(static_cast<DWORD>(milliseconds));
+}
 
-    /**
-     * @brief 获取高精度单调时间戳
-     * @return 自系统启动以来的秒数 (double 精度)，不受系统时间调整影响
-     */
-    double TimeNow();
+double HAL::TimeNow()
+{
+    using namespace std::chrono;
+    return duration_cast<duration<double>>(steady_clock::now().time_since_epoch()).count();
+}
 
-    /**
-     * @brief 线程睡眠指定毫秒数
-     * @param milliseconds 睡眠时间 (毫秒)
-     */
-    void SleepMs(int milliseconds);
+// ================================================= 事件同步类 (Event / Signal)
 
-    // ==================================================================================
-    // 事件同步类 (Event / Signal)
-    // ==================================================================================
-    enum class EventMode
+struct HAL::Event::Impl
+{
+    HANDLE hEvent = nullptr;
+    bool isAvailable = false;
+};
+
+HAL::Event::Event(EventMode mode, bool initialState)
+{
+    m_pImpl = std::make_unique<Impl>(); // 分配 PIMPL 内存
+
+    const BOOL manualReset = (mode == EventMode::ManualReset) ? TRUE : FALSE;
+    const BOOL initial = initialState ? TRUE : FALSE;
+
+    m_pImpl->hEvent = CreateEventW(nullptr, manualReset, initial, nullptr);
+    m_pImpl->isAvailable = m_pImpl->hEvent != nullptr;
+
+    if (m_pImpl->hEvent == nullptr)
     {
-        ManualReset, // 手动重置：Set() 后保持 Signal 状态，直到显式调用 Reset()
-        AutoReset    // 自动重置：唤醒一个等待线程后，自动切回 Non-Signal 状态
-    };
+        // 创建失败，清理资源
+        m_pImpl->hEvent = nullptr;
+        m_pImpl->isAvailable = false;
 
-    class Event
+        throw std::runtime_error("Failed to create event");
+    }
+}
+
+HAL::Event::~Event()
+{
+    if (m_pImpl->isAvailable)
     {
-      public:
-        /**
-         * @brief 创建同步事件
-         * @param mode 复位模式 (ManualReset / AutoReset)
-         * @param initialState 初始状态 (true: 有信号, false: 无信号)
-         */
-        Event(EventMode mode = EventMode::ManualReset, bool initialState = false);
-        ~Event();
+        CloseHandle(m_pImpl->hEvent);
+        m_pImpl->hEvent = nullptr;
+        m_pImpl->isAvailable = false;
+    }
+}
 
-        /**
-         * @brief 触发事件 (Set Event / Signal)
-         * @note 唤醒正在等待的线程
-         */
-        void Set();
-
-        /**
-         * @brief 重置事件 (Reset Event / Unsignal)
-         * @note 设置为无信号状态
-         */
-        void Reset();
-
-        /**
-         * @brief 等待事件 (无限等待)
-         * @return true: 等待成功 (收到信号); false: 错误
-         */
-        bool Wait();
-
-        /**
-         * @brief 等待事件 (带超时)
-         * @param timeoutMs 超时时间(ms)
-         * @return true: 等待成功 (收到信号); false: 超时或错误
-         */
-        bool WaitFor(int timeoutMs);
-
-      private:
-        struct Impl;
-        std::unique_ptr<Impl> m_pImpl;
-    };
-
-    // ==================================================================================
-    // 串口通信类 (Serial Port)
-    // ==================================================================================
-
-    class Serial
+void HAL::Event::Set()
+{
+    if (m_pImpl->isAvailable)
     {
-      public:
-        Serial();
-        // 析构函数必须在实现文件中定义，以支持 std::unique_ptr 的 PIMPL 模式
-        ~Serial();
+        SetEvent(m_pImpl->hEvent);
+    }
+}
 
-        /**
-         * @brief 打开并初始化串口, 使用8N1格式
-         * @param portName 串口名称 (e.g., Windows: "COM3", Linux: "/dev/ttyUSB0")
-         * @param baudRate 波特率 (e.g., 9600, 115200)
-         * @param readTimeoutMs 读取超时时间(ms)。-1 表示无限等待
-         * @param writeTimeoutMs 写入超时时间(ms)。-1 表示无限等待
-         * @return true: 打开成功; false: 打开失败
-         */
-        bool Open(const std::string &portName, int baudRate = 115200, int readTimeoutMs = 1, int writeTimeoutMs = 1);
-
-        /**
-         * @brief 向串口写入数据 (同步阻塞)
-         * @param data 指向待发送数据的缓冲区 (数据只读，不会被修改)
-         * @param length 待发送数据的字节长度
-         * @param bytesWritten [out] 实际写入的字节数
-         * @return true: 写入过程无底层错误; false: 写入失败或发生硬件错误
-         */
-        bool Write(const uint8_t *data, uint32_t length, uint32_t *bytesWritten = nullptr);
-
-        /**
-         * @brief 从串口读取数据 (同步阻塞)
-         * @param buffer 接收数据的缓冲区指针
-         * @param length 缓冲区的大小 (期望读取的最大字节数)
-         * @param bytesRead [out] 实际读取到的字节数
-         * @return true: 读取成功 (注意：读取字节数可能小于 length或者为 0); false: 底层错误
-         * @note 若超时，返回 false，且 *bytesRead (若非空) 可能为 0
-         */
-        bool Read(uint8_t *buffer, uint32_t length, uint32_t *bytesRead = nullptr);
-
-        /**
-         * @brief 清空串口底层的接收和发送缓冲区
-         * @return true: 清空成功; false: 失败
-         */
-        bool Clear();
-
-        /**
-         * @brief 关闭串口释放资源
-         * @return true: 关闭成功; false: 失败
-         */
-        bool Close();
-
-      private:
-        struct Impl;
-        std::unique_ptr<Impl> m_pImpl;
-    };
-
-    // ==================================================================================
-    // UDP 套接字通信类 (UDP Socket)
-    // ==================================================================================
-
-    /**
-     * @brief IP 地址结构体
-     * @note ！！！重要！！！
-     * 接口层所有数据均使用 **主机字节序 (Host Byte Order)**。
-     * 底层实现负责转换为网络字节序 (Network Byte Order)。
-     * 请直接赋值，如 ip = 0xC0A80001 (192.168.0.1), port = 8080。
-     */
-    struct IpAddress
+void HAL::Event::Reset()
+{
+    if (m_pImpl->isAvailable)
     {
-        uint32_t ip;   // Host Byte Order
-        uint16_t port; // Host Byte Order
-    };
+        ResetEvent(m_pImpl->hEvent);
+    }
+}
 
-    /**
-     * @brief 将字符串形式的 IP 地址转换为 32 位整型
-     * @param ipStr IP 字符串，例如 "192.168.0.1"
-     * @param ipOutUi32 [out] 转换后的主机字节序 uint32_t IP 地址
-     * @return true: 转换成功; false: 格式错误或转换失败
-     */
-    bool String2Ip(const std::string &ipStr, uint32_t &ipOutUi32);
-
-    /**
-     * @brief 将 32 位整型 IP 地址转换为字符串
-     * @param ipUi32 主机字节序的 uint32_t IP 地址
-     * @param ipStrOut [out] 转换后的字符串，例如 "192.168.0.1"
-     * @return true: 转换成功; false: 转换失败
-     */
-    bool Ip2String(uint32_t ipUi32, std::string &ipStrOut);
-
-    class UdpSocket
+bool HAL::Event::Wait()
+{
+    if (!m_pImpl->isAvailable)
     {
-      public:
-        UdpSocket();
-        ~UdpSocket();
+        return false;
+    }
 
-        /**
-         * @brief 绑定本地端口 (结构体重载版本)
-         * @param bindAddress 本地 IP 和端口信息 (Host Byte Order)
-         * @param recvTimeoutMs 接收超时时间(ms)。-1 表示无限等待，0 表示非阻塞
-         */
-        bool Bind(const IpAddress &bindAddress, int recvTimeoutMs = -1);
+    return WaitForSingleObject(m_pImpl->hEvent, INFINITE) == WAIT_OBJECT_0;
+}
 
-        /**
-         * @brief 绑定本地端口 (作为服务端或接收端时调用)
-         * @param bindAddressStr 本地 IP 地址字符串 (e.g., "0.0.0.0" 或 "192.168.1.5")
-         * @param localPort 本地端口号 (Host Byte Order)
-         * @param recvTimeoutMs 接收超时时间(ms)。-1 表示无限等待，0 表示非阻塞
-         * @return true: 绑定成功; false: 端口被占用或失败
-         */
-        bool Bind(const std::string &bindAddressStr, uint16_t localPort, int recvTimeoutMs = -1);
+bool HAL::Event::WaitFor(int timeoutMs)
+{
+    if (!m_pImpl->isAvailable)
+    {
+        return false;
+    }
 
-        /**
-         * @brief 接收 UDP 数据 (同步阻塞)
-         * @param recvBuffer 接收缓冲区
-         * @param bufferSize 缓冲区最大容量
-         * @param bytesReceived [out] 实际接收到的字节数
-         * @param source [out] 发送方的 IP 和端口信息 (Host Byte Order)
-         * @return true: 成功收到数据; false: 超时或 Socket 错误
-         */
-        bool Recv(uint8_t *recvBuffer, uint32_t bufferSize, uint32_t *bytesReceived, IpAddress &source);
+    // 非阻塞：立即返回成功（非错误）
+    if (timeoutMs == 0)
+        return true;
 
-        /**
-         * @brief 发送 UDP 数据 (同步阻塞)
-         * @param target 目标 IP 和端口 (Host Byte Order)
-         * @param data 待发送数据指针 (只读)
-         * @param length 数据长度
-         * @return true: 发送成功 (数据已写入系统缓冲区); false: 发送失败
-         */
-        bool Send(const IpAddress &target, const uint8_t *data, uint32_t length);
+    // 负数表示无限等待
+    const DWORD timeout = (timeoutMs < 0) ? INFINITE : static_cast<DWORD>(timeoutMs);
+    const DWORD waitResult = WaitForSingleObject(m_pImpl->hEvent, timeout);
+    return waitResult == WAIT_OBJECT_0;
+}
 
-        /**
-         * @brief 关闭 Socket 释放资源
-         */
-        void Close();
+// ================================================= 串口通信类 (Serial Port)
+struct HAL::Serial::Impl
+{
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    bool isOpen = false;
+};
 
-      private:
-        struct Impl;
-        std::unique_ptr<Impl> m_pImpl;
-    };
+HAL::Serial::Serial()
+{
+    m_pImpl = std::make_unique<Impl>();
+}
 
-} // namespace HAL
+// 析构时确保资源释放
+HAL::Serial::~Serial()
+{
+    Close();
+}
+
+bool HAL::Serial::Open(const std::string &portName, int baudRate, int readTimeoutMs, int writeTimeoutMs)
+{
+    // 确保Pimpl内存正确初始化
+    if (!m_pImpl)
+    {
+        return false;
+    }
+
+    // 如果已经打开，先关闭重新打开
+    if (m_pImpl->isOpen)
+    {
+        Close();
+    }
+
+    // Windows 访问串口需使用 "\\.\\COMx" 格式
+    const std::string fullName = "\\\\.\\" + portName;
+    m_pImpl->handle = CreateFileA(fullName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0,
+                                  // 创建失败直接返回
+                                  nullptr);
+
+    if (m_pImpl->handle == INVALID_HANDLE_VALUE)
+    {
+        return false;
+        // 设置收发缓冲区大小
+    }
+
+    if (!SetupComm(m_pImpl->handle, 1024, 1024))
+    {
+        Close();
+        return false;
+        // 配置串口超时
+    }
+
+    COMMTIMEOUTS timeouts = {};
+
+    // 读超时为 0 时，真正非阻塞读取（Windows API 确保真正非阻塞立即返回）
+    if (readTimeoutMs == 0)
+    {
+        timeouts.ReadIntervalTimeout = MAXDWORD;
+        timeouts.ReadTotalTimeoutMultiplier = 0;
+        timeouts.ReadTotalTimeoutConstant = 0;
+    }
+    // 负数表示无限等待
+    else if (readTimeoutMs < 0)
+    {
+        timeouts.ReadIntervalTimeout = 0;
+        timeouts.ReadTotalTimeoutMultiplier = 0;
+        timeouts.ReadTotalTimeoutConstant = 0;
+    }
+    // 阻塞读取，使用固定超时
+    else
+    {
+        timeouts.ReadIntervalTimeout = 0;
+        timeouts.ReadTotalTimeoutMultiplier = 0;
+        timeouts.ReadTotalTimeoutConstant = static_cast<DWORD>(readTimeoutMs);
+    }
+
+    // 写超时使用固定值
+    timeouts.WriteTotalTimeoutMultiplier = 0;
+    // 无限等待写入完成
+    if (writeTimeoutMs < 0)
+    {
+        timeouts.WriteTotalTimeoutConstant = 0;
+    }
+    else
+    {
+        timeouts.WriteTotalTimeoutConstant = static_cast<DWORD>(writeTimeoutMs);
+    }
+
+    if (!SetCommTimeouts(m_pImpl->handle, &timeouts))
+    {
+        Close();
+        return false;
+    }
+
+    // 获取当前串口参数
+    DCB dcb = {};
+    dcb.DCBlength = sizeof(DCB);
+    if (!GetCommState(m_pImpl->handle, &dcb))
+    {
+        Close();
+        return false;
+    }
+
+    // 强制 8N1 配置
+    dcb.BaudRate = baudRate;
+    dcb.ByteSize = 8;
+    dcb.Parity = NOPARITY;
+    dcb.StopBits = ONESTOPBIT;
+    // 关闭所有流控
+    dcb.fBinary = TRUE;
+    dcb.fParity = FALSE;
+    dcb.fOutxCtsFlow = FALSE;
+    dcb.fOutxDsrFlow = FALSE;
+    dcb.fDtrControl = DTR_CONTROL_ENABLE;
+    dcb.fDsrSensitivity = FALSE;
+    dcb.fOutX = FALSE;
+    dcb.fInX = FALSE;
+    dcb.fRtsControl = RTS_CONTROL_ENABLE;
+
+    // 应用串口参数
+    if (!SetCommState(m_pImpl->handle, &dcb))
+    {
+        Close();
+        return false;
+    }
+
+    // 清空收发缓冲区，保证干净起步
+    PurgeComm(m_pImpl->handle, PURGE_TXCLEAR | PURGE_RXCLEAR);
+    m_pImpl->isOpen = true;
+    return true;
+}
+
+bool HAL::Serial::Write(const uint8_t *data, uint32_t length, uint32_t *bytesWritten)
+{
+    if (!m_pImpl->isOpen)
+        return false;
+
+    DWORD written = 0;
+    const BOOL ok = WriteFile(m_pImpl->handle, data, static_cast<DWORD>(length), &written, nullptr);
+
+    if (bytesWritten)
+        *bytesWritten = static_cast<uint32_t>(written);
+
+    return ok == TRUE;
+}
+
+bool HAL::Serial::Read(uint8_t *buffer, uint32_t length, uint32_t *bytesRead)
+{
+    if (!m_pImpl->isOpen)
+        return false;
+
+    DWORD readCount = 0;
+    const BOOL ok = ReadFile(m_pImpl->handle, buffer, static_cast<DWORD>(length), &readCount, nullptr);
+
+    if (bytesRead)
+        *bytesRead = static_cast<uint32_t>(readCount);
+
+    return ok == TRUE;
+}
+
+bool HAL::Serial::Clear()
+{
+    if (!m_pImpl->isOpen)
+        return false;
+
+    return PurgeComm(m_pImpl->handle, PURGE_TXCLEAR | PURGE_RXCLEAR) == TRUE;
+}
+
+bool HAL::Serial::Close()
+{
+    // 允许重复关闭
+
+    if (!m_pImpl)
+        return false;
+
+    if (m_pImpl->handle != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(m_pImpl->handle);
+        m_pImpl->handle = INVALID_HANDLE_VALUE;
+    }
+
+    m_pImpl->isOpen = false;
+    return true;
+}
+
+// ================================================= UDP Socket 实现
+
+HAL::IpAddress HAL::IpAddr(uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint16_t port)
+{
+    HAL::IpAddress addr;
+    addr.ip = (static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(b) << 16) | (static_cast<uint32_t>(c) << 8) |
+              static_cast<uint32_t>(d);
+    addr.port = port;
+    return addr;
+}
+
+bool HAL::String2Ip(const std::string &ipStr, uint32_t &ipOutUi32)
+{
+    // 空字符串直接失败
+    if (ipStr.empty())
+        return false;
+
+    // 将字符串转换为网络序 IP
+    IN_ADDR addr = {};
+    if (InetPtonA(AF_INET, ipStr.c_str(), &addr) != 1)
+        return false;
+
+    // 转换为主机序
+    ipOutUi32 = ntohl(addr.S_un.S_addr);
+    return true;
+}
+
+bool HAL::Ip2String(uint32_t ipUi32, std::string &ipStrOut)
+{
+    // 主机序转网络序
+    IN_ADDR addr = {};
+    addr.S_un.S_addr = htonl(ipUi32);
+
+    // 转换为字符串
+    char buffer[INET_ADDRSTRLEN] = {};
+    if (InetNtopA(AF_INET, &addr, buffer, static_cast<DWORD>(sizeof(buffer))) == nullptr)
+    {
+        return false;
+    }
+
+    ipStrOut = buffer;
+    return true;
+}
+
+struct HAL::UdpSocket::Impl
+{
+    SOCKET socketHandle = INVALID_SOCKET;
+    int recvTimeoutMs = -1; // 保存接收超时参数
+    bool isOpen = false;    // 标记是否已成功初始化
+};
+
+HAL::UdpSocket::UdpSocket()
+{
+    m_pImpl = std::make_unique<Impl>();
+}
+
+HAL::UdpSocket::~UdpSocket()
+{
+    Close();
+}
+
+namespace
+{
+    static std::once_flag s_wsaOnce;
+
+    void EnsureWsaInitialized()
+    {
+        std::call_once(s_wsaOnce, []() {
+            WSADATA wsaData{};
+            if (WSAStartup(MAKEWORD(2, 2), &wsaData) == 0)
+            {
+                std::atexit([]() { WSACleanup(); }); // 注册在正常退出时调用
+            }
+        });
+    }
+} // namespace
+
+bool HAL::UdpSocket::Bind(const IpAddress &bindAddress, int recvTimeoutMs)
+{
+    // 防御：PIMPL 未初始化
+    if (!m_pImpl)
+        return false;
+
+    // 保证 Winsock 已初始化，使用WSAStartup
+    EnsureWsaInitialized();
+
+    // 如果已经打开，先关闭重新绑定
+    if (m_pImpl->isOpen)
+        Close();
+
+    // 创建 UDP Socket
+    m_pImpl->socketHandle = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (m_pImpl->socketHandle == INVALID_SOCKET)
+    {
+        Close();
+        return false;
+    }
+
+    // 非阻塞模式：FIONBIO = 1
+    const u_long nonBlocking = (recvTimeoutMs == 0) ? 1UL : 0UL;
+    if (ioctlsocket(m_pImpl->socketHandle, FIONBIO, const_cast<u_long *>(&nonBlocking)) == SOCKET_ERROR)
+    {
+        Close();
+        return false;
+    }
+
+    // 正超时：设置 SO_RCVTIMEO
+    if (recvTimeoutMs > 0)
+    {
+        const DWORD timeout = static_cast<DWORD>(recvTimeoutMs);
+        setsockopt(m_pImpl->socketHandle, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeout),
+                   sizeof(timeout));
+    }
+
+    // 负数：无限等待
+    else if (recvTimeoutMs < 0)
+    {
+        const DWORD timeout = 0;
+        setsockopt(m_pImpl->socketHandle, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeout),
+                   sizeof(timeout));
+    }
+
+    // 设置 UDP 收发缓冲区大小
+    const int recvBufSize = 65536; // 接收缓冲区
+    const int sendBufSize = 65536; // 发送缓冲区
+    setsockopt(m_pImpl->socketHandle, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char *>(&recvBufSize),
+               sizeof(recvBufSize));
+    setsockopt(m_pImpl->socketHandle, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char *>(&sendBufSize),
+               sizeof(sendBufSize));
+
+    // 绑定地址与端口（注意主机序 -> 网络序）
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(bindAddress.port);
+    addr.sin_addr.S_un.S_addr = htonl(bindAddress.ip);
+
+    // 执行 bind
+    if (bind(m_pImpl->socketHandle, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) == SOCKET_ERROR)
+    {
+        Close();
+        return false;
+    }
+
+    // 缓存超时参数
+    m_pImpl->recvTimeoutMs = recvTimeoutMs;
+
+    m_pImpl->isOpen = true;
+    return true;
+}
+
+bool HAL::UdpSocket::Bind(const std::string &bindAddressStr, uint16_t localPort, int recvTimeoutMs)
+{
+    // 将字符串 IP 转为主机序
+    uint32_t ipHost = 0;
+    if (!String2Ip(bindAddressStr, ipHost))
+    {
+        return false;
+    }
+
+    IpAddress addr = {ipHost, localPort};
+    return Bind(addr, recvTimeoutMs);
+}
+
+bool HAL::UdpSocket::Recv(uint8_t *recvBuffer, uint32_t bufferSize, uint32_t *bytesReceived, IpAddress &source)
+{
+    if (!m_pImpl->isOpen || !recvBuffer)
+        return false;
+    if (bytesReceived == nullptr)
+        return false;
+
+    // 接收数据并获取来源地址
+    sockaddr_in from = {};
+    int fromLen = sizeof(from);
+    const int received = recvfrom(m_pImpl->socketHandle, reinterpret_cast<char *>(recvBuffer),
+                                  static_cast<int>(bufferSize), 0, reinterpret_cast<sockaddr *>(&from), &fromLen);
+
+    if (received == SOCKET_ERROR)
+    // 读取失败，检查错误码
+    {
+        const int lastError = WSAGetLastError();
+        if (bytesReceived)
+        {
+            *bytesReceived = 0;
+        }
+
+        // 非阻塞或超时：返回 false 但不是致命错误
+        if (lastError == WSAEWOULDBLOCK || lastError == WSAETIMEDOUT)
+        {
+            return false;
+        }
+        // 其它错误直接失败
+
+        return false;
+    }
+    // 返回实际接收字节数
+
+    if (bytesReceived)
+    {
+        *bytesReceived = static_cast<uint32_t>(received);
+    }
+    // 填充发送方地址（网络序 -> 主机序）
+
+    source.ip = ntohl(from.sin_addr.S_un.S_addr);
+    source.port = ntohs(from.sin_port);
+    return true;
+}
+
+bool HAL::UdpSocket::Send(const IpAddress &target, const uint8_t *data, uint32_t length)
+{
+    if (!m_pImpl->isOpen)
+        return false;
+    if (data == nullptr)
+        return false;
+
+    // 目标地址（主机序 -> 网络序）
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(target.port);
+    addr.sin_addr.S_un.S_addr = htonl(target.ip);
+
+    // 发送数据（同步）
+    const int sent = sendto(m_pImpl->socketHandle, reinterpret_cast<const char *>(data), static_cast<int>(length), 0,
+                            reinterpret_cast<const sockaddr *>(&addr), sizeof(addr));
+
+    return sent != SOCKET_ERROR;
+}
+
+void HAL::UdpSocket::Close()
+{
+    // 允许重复关闭
+
+    // 防御：PIMPL 未初始化
+    if (!m_pImpl)
+        return;
+    if (m_pImpl->socketHandle != INVALID_SOCKET)
+    {
+        closesocket(m_pImpl->socketHandle);
+        m_pImpl->socketHandle = INVALID_SOCKET;
+    }
+    m_pImpl->isOpen = false;
+}
+
+#endif
+
+#ifdef __linux__
+// ===================================================================================
+// Linux Implementation
+// ===================================================================================
+
+// //TODO Implement Linux versions
+
+#endif
