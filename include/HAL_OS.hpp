@@ -29,8 +29,11 @@ namespace HAL
 
     /**
      * @brief 获取高精度单调时间戳
-     * @return 自系统启动以来的秒数 (double 精度)，不受系统时间调整影响
+     * @return 单调时钟读数 (秒)，用于计算时间差，不受系统时间调整影响
      */
+    double TimeNowSec();
+
+    // 兼容旧接口，新代码推荐使用 TimeNowSec()
     double TimeNow();
 
     /**
@@ -79,7 +82,7 @@ namespace HAL
 
         /**
          * @brief 等待事件 (带超时)
-         * @param timeoutMs 超时时间(ms)
+         * @param timeoutMs 超时时间(ms)，0 表示立即检查信号状态，负数表示无限等待
          * @return true: 等待成功 (收到信号); false: 超时或错误
          */
         bool WaitFor(int timeoutMs);
@@ -151,24 +154,24 @@ namespace HAL
     // ==================================================================================
 
     /**
-     * @brief IP 地址结构体
+     * @brief UDP 地址 (IPv4 和端口)
      * @note ！！！重要！！！
      * 接口层所有数据均使用 **主机字节序 (Host Byte Order)**。
      * 底层实现负责转换为网络字节序 (Network Byte Order)。
      * 请直接赋值，如 ip = 0xC0A80001 (192.168.0.1), port = 8080。
      */
-    struct IpAddress
+    struct UdpAddr
     {
         uint32_t ip;   // Host Byte Order
         uint16_t port; // Host Byte Order
     };
 
     /**
-     * @brief 创建一个 IpAddress 结构体
-     * @note 使用样例：IpAddress addr = HAL::IpAddr(192, 168, 1, 100, 8080);
-     * @return IpAddress 结构体
+     * @brief 创建一个 UdpAddr 结构体
+     * @note 使用样例：UdpAddr addr = HAL::IpAddr(192, 168, 1, 100, 8080);
+     * @return UdpAddr 结构体
      */
-    IpAddress IpAddr(uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint16_t port);
+    UdpAddr IpAddr(uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint16_t port);
 
     /**
      * @brief 将字符串形式的 IP 地址转换为 32 位整型
@@ -197,7 +200,7 @@ namespace HAL
          * @param bindAddress 本地 IP 和端口信息 (Host Byte Order)
          * @param recvTimeoutMs 接收超时时间(ms)。-1 表示无限等待，0 表示非阻塞
          */
-        bool Bind(const IpAddress &bindAddress, int recvTimeoutMs = -1);
+        bool Bind(const UdpAddr &bindAddress, int recvTimeoutMs = -1);
 
         /**
          * @brief 绑定本地端口 (作为服务端或接收端时调用)
@@ -216,7 +219,7 @@ namespace HAL
          * @param source [out] 发送方的 IP 和端口信息 (Host Byte Order)
          * @return true: 成功收到数据; false: 超时或 Socket 错误
          */
-        bool Recv(uint8_t *recvBuffer, uint32_t bufferSize, uint32_t *bytesReceived, IpAddress &source);
+        bool Recv(uint8_t *recvBuffer, uint32_t bufferSize, uint32_t *bytesReceived, UdpAddr &source);
 
         /**
          * @brief 发送 UDP 数据 (同步阻塞)
@@ -225,7 +228,7 @@ namespace HAL
          * @param length 数据长度
          * @return true: 发送成功 (数据已写入系统缓冲区); false: 发送失败
          */
-        bool Send(const IpAddress &target, const uint8_t *data, uint32_t length);
+        bool Send(const UdpAddr &target, const uint8_t *data, uint32_t length);
 
         /**
          * @brief 关闭 Socket 释放资源

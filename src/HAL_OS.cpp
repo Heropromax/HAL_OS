@@ -22,7 +22,8 @@
 // Windows Implementation
 // ===================================================================================
 #include <chrono>
-#include <mutex>
+#include <cstdlib>
+#include <stdexcept>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -37,10 +38,15 @@ void HAL::SleepMs(int milliseconds)
     Sleep(static_cast<DWORD>(milliseconds));
 }
 
-double HAL::TimeNow()
+double HAL::TimeNowSec()
 {
     using namespace std::chrono;
     return duration_cast<duration<double>>(steady_clock::now().time_since_epoch()).count();
+}
+
+double HAL::TimeNow()
+{
+    return TimeNowSec();
 }
 
 // ================================================= 事件同步类 (Event / Signal)
@@ -114,11 +120,7 @@ bool HAL::Event::WaitFor(int timeoutMs)
         return false;
     }
 
-    // 非阻塞：立即返回成功（非错误）
-    if (timeoutMs == 0)
-        return true;
-
-    // 负数表示无限等待
+    // 超时为 0 时立即检查状态，自动复位事件仍由系统消费信号
     const DWORD timeout = (timeoutMs < 0) ? INFINITE : static_cast<DWORD>(timeoutMs);
     const DWORD waitResult = WaitForSingleObject(m_pImpl->hEvent, timeout);
     return waitResult == WAIT_OBJECT_0;
@@ -310,9 +312,9 @@ bool HAL::Serial::Close()
 
 // ================================================= UDP Socket 实现
 
-HAL::IpAddress HAL::IpAddr(uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint16_t port)
+HAL::UdpAddr HAL::IpAddr(uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint16_t port)
 {
-    HAL::IpAddress addr;
+    HAL::UdpAddr addr;
     addr.ip = (static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(b) << 16) | (static_cast<uint32_t>(c) << 8) |
               static_cast<uint32_t>(d);
     addr.port = port;
@@ -331,7 +333,7 @@ bool HAL::String2Ip(const std::string &ipStr, uint32_t &ipOutUi32)
         return false;
 
     // 转换为主机序
-    ipOutUi32 = ntohl(addr.S_un.S_addr);
+    ipOutUi32 = ntohl(addr.s_addr);
     return true;
 }
 
@@ -339,7 +341,7 @@ bool HAL::Ip2String(uint32_t ipUi32, std::string &ipStrOut)
 {
     // 主机序转网络序
     IN_ADDR addr = {};
-    addr.S_un.S_addr = htonl(ipUi32);
+    addr.s_addr = htonl(ipUi32);
 
     // 转换为字符串
     char buffer[INET_ADDRSTRLEN] = {};
@@ -355,8 +357,6 @@ bool HAL::Ip2String(uint32_t ipUi32, std::string &ipStrOut)
 struct HAL::UdpSocket::Impl
 {
     SOCKET socketHandle = INVALID_SOCKET;
-    int recvTimeoutMs = -1; // 保存接收超时参数
-    bool isOpen = false;    // 标记是否已成功初始化
 };
 
 HAL::UdpSocket::UdpSocket()
@@ -371,90 +371,73 @@ HAL::UdpSocket::~UdpSocket()
 
 namespace
 {
-    static std::once_flag s_wsaOnce;
-
-    void EnsureWsaInitialized()
+    sockaddr_in ToSockAddr(const HAL::UdpAddr &address)
     {
-        std::call_once(s_wsaOnce, []() {
+        sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(address.port);
+        addr.sin_addr.s_addr = htonl(address.ip);
+        return addr;
+    }
+
+    bool EnsureWsaInitialized()
+    {
+        static const bool initialized = []() {
             WSADATA wsaData{};
-            if (WSAStartup(MAKEWORD(2, 2), &wsaData) == 0)
-            {
-                std::atexit([]() { WSACleanup(); }); // 注册在正常退出时调用
-            }
-        });
+            if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0)
+                return false;
+
+            std::atexit([]() { WSACleanup(); });
+            return true;
+        }();
+        return initialized;
     }
 } // namespace
 
-bool HAL::UdpSocket::Bind(const IpAddress &bindAddress, int recvTimeoutMs)
+bool HAL::UdpSocket::Bind(const UdpAddr &bindAddress, int recvTimeoutMs)
 {
-    // 防御：PIMPL 未初始化
-    if (!m_pImpl)
+    if (!EnsureWsaInitialized())
         return false;
 
-    // 保证 Winsock 已初始化，使用WSAStartup
-    EnsureWsaInitialized();
+    Close();
+    SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock == INVALID_SOCKET)
+        return false;
 
-    // 如果已经打开，先关闭重新绑定
-    if (m_pImpl->isOpen)
-        Close();
-
-    // 创建 UDP Socket
-    m_pImpl->socketHandle = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (m_pImpl->socketHandle == INVALID_SOCKET)
+    // 新建套接字默认阻塞且无限等待，只有非阻塞或有限超时需要额外配置
+    if (recvTimeoutMs == 0)
     {
-        Close();
-        return false;
+        u_long nonBlocking = 1;
+        if (ioctlsocket(sock, FIONBIO, &nonBlocking) == SOCKET_ERROR)
+        {
+            closesocket(sock);
+            return false;
+        }
     }
-
-    // 非阻塞模式：FIONBIO = 1
-    const u_long nonBlocking = (recvTimeoutMs == 0) ? 1UL : 0UL;
-    if (ioctlsocket(m_pImpl->socketHandle, FIONBIO, const_cast<u_long *>(&nonBlocking)) == SOCKET_ERROR)
-    {
-        Close();
-        return false;
-    }
-
-    // 正超时：设置 SO_RCVTIMEO
-    if (recvTimeoutMs > 0)
+    else if (recvTimeoutMs > 0)
     {
         const DWORD timeout = static_cast<DWORD>(recvTimeoutMs);
-        setsockopt(m_pImpl->socketHandle, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeout),
-                   sizeof(timeout));
+        if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeout), sizeof(timeout)) ==
+            SOCKET_ERROR)
+        {
+            closesocket(sock);
+            return false;
+        }
     }
 
-    // 负数：无限等待
-    else if (recvTimeoutMs < 0)
+    // 尝试使用 64 KiB 收发缓冲区，设置失败时沿用系统默认值
+    const int bufferSize = 65536;
+    setsockopt(sock, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char *>(&bufferSize), sizeof(bufferSize));
+    setsockopt(sock, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char *>(&bufferSize), sizeof(bufferSize));
+
+    const sockaddr_in addr = ToSockAddr(bindAddress);
+    if (bind(sock, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) == SOCKET_ERROR)
     {
-        const DWORD timeout = 0;
-        setsockopt(m_pImpl->socketHandle, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeout),
-                   sizeof(timeout));
-    }
-
-    // 设置 UDP 收发缓冲区大小
-    const int recvBufSize = 65536; // 接收缓冲区
-    const int sendBufSize = 65536; // 发送缓冲区
-    setsockopt(m_pImpl->socketHandle, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char *>(&recvBufSize),
-               sizeof(recvBufSize));
-    setsockopt(m_pImpl->socketHandle, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char *>(&sendBufSize),
-               sizeof(sendBufSize));
-
-    // 绑定地址与端口（注意主机序 -> 网络序）
-    sockaddr_in addr = {};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(bindAddress.port);
-    addr.sin_addr.S_un.S_addr = htonl(bindAddress.ip);
-
-    // 执行 bind
-    if (bind(m_pImpl->socketHandle, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) == SOCKET_ERROR)
-    {
-        Close();
+        closesocket(sock);
         return false;
     }
 
-    // 缓存超时参数
-    m_pImpl->recvTimeoutMs = recvTimeoutMs;
-
-    m_pImpl->isOpen = true;
+    m_pImpl->socketHandle = sock;
     return true;
 }
 
@@ -467,15 +450,17 @@ bool HAL::UdpSocket::Bind(const std::string &bindAddressStr, uint16_t localPort,
         return false;
     }
 
-    IpAddress addr = {ipHost, localPort};
+    UdpAddr addr = {ipHost, localPort};
     return Bind(addr, recvTimeoutMs);
 }
 
-bool HAL::UdpSocket::Recv(uint8_t *recvBuffer, uint32_t bufferSize, uint32_t *bytesReceived, IpAddress &source)
+bool HAL::UdpSocket::Recv(uint8_t *recvBuffer, uint32_t bufferSize, uint32_t *bytesReceived, UdpAddr &source)
 {
-    if (!m_pImpl->isOpen || !recvBuffer)
+    if (!bytesReceived)
         return false;
-    if (bytesReceived == nullptr)
+
+    *bytesReceived = 0;
+    if (m_pImpl->socketHandle == INVALID_SOCKET || !recvBuffer)
         return false;
 
     // 接收数据并获取来源地址
@@ -485,49 +470,20 @@ bool HAL::UdpSocket::Recv(uint8_t *recvBuffer, uint32_t bufferSize, uint32_t *by
                                   static_cast<int>(bufferSize), 0, reinterpret_cast<sockaddr *>(&from), &fromLen);
 
     if (received == SOCKET_ERROR)
-    // 读取失败，检查错误码
-    {
-        const int lastError = WSAGetLastError();
-        if (bytesReceived)
-        {
-            *bytesReceived = 0;
-        }
-
-        // 非阻塞或超时：返回 false 但不是致命错误
-        if (lastError == WSAEWOULDBLOCK || lastError == WSAETIMEDOUT)
-        {
-            return false;
-        }
-        // 其它错误直接失败
-
         return false;
-    }
-    // 返回实际接收字节数
 
-    if (bytesReceived)
-    {
-        *bytesReceived = static_cast<uint32_t>(received);
-    }
-    // 填充发送方地址（网络序 -> 主机序）
-
-    source.ip = ntohl(from.sin_addr.S_un.S_addr);
+    *bytesReceived = static_cast<uint32_t>(received);
+    source.ip = ntohl(from.sin_addr.s_addr);
     source.port = ntohs(from.sin_port);
     return true;
 }
 
-bool HAL::UdpSocket::Send(const IpAddress &target, const uint8_t *data, uint32_t length)
+bool HAL::UdpSocket::Send(const UdpAddr &target, const uint8_t *data, uint32_t length)
 {
-    if (!m_pImpl->isOpen)
-        return false;
-    if (data == nullptr)
+    if (m_pImpl->socketHandle == INVALID_SOCKET || !data)
         return false;
 
-    // 目标地址（主机序 -> 网络序）
-    sockaddr_in addr = {};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(target.port);
-    addr.sin_addr.S_un.S_addr = htonl(target.ip);
-
+    const sockaddr_in addr = ToSockAddr(target);
     // 发送数据（同步）
     const int sent = sendto(m_pImpl->socketHandle, reinterpret_cast<const char *>(data), static_cast<int>(length), 0,
                             reinterpret_cast<const sockaddr *>(&addr), sizeof(addr));
@@ -537,17 +493,11 @@ bool HAL::UdpSocket::Send(const IpAddress &target, const uint8_t *data, uint32_t
 
 void HAL::UdpSocket::Close()
 {
-    // 允许重复关闭
-
-    // 防御：PIMPL 未初始化
-    if (!m_pImpl)
-        return;
     if (m_pImpl->socketHandle != INVALID_SOCKET)
     {
         closesocket(m_pImpl->socketHandle);
         m_pImpl->socketHandle = INVALID_SOCKET;
     }
-    m_pImpl->isOpen = false;
 }
 
 #endif
